@@ -2,7 +2,7 @@
 // Anyone who opens the site can see this token, as with any site that calls TMDB from the browser;
 // it only grants read access. Regenerate it at themoviedb.org (Settings, API) if it leaks.
 window.CINETRACK_CONFIG = {
-  tmdbToken: "",
+  tmdbToken: "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiI3MDJlNzk5MDJlZWU3ZDZkZTIyYTNjOGUyMGUyYzE4ZSIsIm5iZiI6MTc5Nzg0NDcyNi4zMDksInN1YiI6IjZiMjhlZWY2MGM5OGNlYmU3Mjc0OWNlNCIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.2M7yub7CkGZA4ZzpSEbiCkDE08jpK2ECVqITO31APAs",
   region: "EG",          // country for release dates, cinemas and streaming availability
   language: "en-US",     // "ar-EG" shows Arabic titles and overviews where TMDB has them
   omdbKey: ""            // optional: an OMDb key (omdbapi.com) adds IMDb scores to title pages
