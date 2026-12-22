@@ -176,11 +176,17 @@ async function startSession(newName) {
   if (!reached && !local) { $('#view').innerHTML = `<div class="page">${empty('Could not load your account. Check your connection and try again.', '<button class="pri" id="retry">Try again</button> <button id="so">Sign out</button>')}</div>`; $('#retry').onclick = () => startSession(newName); $('#so').onclick = () => signOut(); return; }
   // changes this device made offline are merged into the account copy rather than replacing it
   let s = cloud && local && (local.upd || 0) > (cloud.upd || 0) ? mergeState(local, cloud) : cloud || local, push = reached && s !== cloud;
-  if (!s) {
-    // a new account picks up a list kept in this browser before accounts existed
-    s = {};
-    if (newName !== null) { try { const anon = localStorage.getItem(KEY), old = localStorage.getItem(OLDKEY); if (anon) { s = JSON.parse(anon); localStorage.removeItem(KEY); toast('The list saved in this browser is now in your account'); } else if (old) s = {legacy: JSON.parse(old)}; } catch (e) {} }
-    push = true;
+  if (!s) { s = {}; push = true; if (newName !== null) try { const old = localStorage.getItem(OLDKEY); if (old) s = {legacy: JSON.parse(old)}; } catch (e) {} }
+  // a list kept in this browser before accounts existed joins the account on the first sign-in here
+  let anon = null; try { anon = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) {}
+  if (anon && ((anon.watch || []).length || (anon.hist || []).length || Object.keys(anon.rate || {}).length || (anon.fp || []).length || (anon.fg || []).length || Object.keys(anon.myrev || {}).length || Object.keys(anon.conn || {}).length)) {
+    const acc = Object.assign(blank(), s);
+    s = mergeState(Object.assign(blank(), anon), acc);
+    s.prof = acc.prof?.name ? acc.prof : (anon.prof?.name ? anon.prof : acc.prof); s.set = acc.set || anon.set;
+    if (acc.legacy) s.legacy = acc.legacy;
+    push = reached; if (reached) localStorage.removeItem(KEY);
+    const n = (anon.watch || []).length + new Set((anon.hist || []).map(h => h.k)).size;
+    setTimeout(() => toast(`Added what was saved in this browser to your account (${n} title${n === 1 ? '' : 's'})`), 800);
   }
   S = Object.assign(blank(), s);
   S.set = Object.assign({region: CFG.region, lang: CFG.language}, S.set);
