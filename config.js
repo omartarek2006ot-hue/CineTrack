@@ -7,12 +7,12 @@ window.CINETRACK_CONFIG = {
   language: "en-US",     // "ar-EG" shows Arabic titles and overviews where TMDB has them
   omdbKey: "",           // optional: an OMDb key (omdbapi.com) adds IMDb scores to title pages
 
-  // Accounts. Fill both from your Firebase project (Project settings, Your apps, Web app) and
-  // everyone has to sign in, and their data is kept in their own account. Leave them empty and
-  // CineTrack keeps data in the browser instead. These values are public by design; access is
-  // controlled by the rules in firestore.rules.
-  firebase: {
-    apiKey: "",
-    projectId: ""
+  // Accounts. With a Supabase project here, everyone has to sign in and their data is kept in
+  // their own account; leave both empty and CineTrack keeps data in the browser instead. The
+  // publishable key is public by design: row-level security in supabase/schema.sql lets each
+  // account read and write only its own row.
+  supabase: {
+    url: "https://isxokruxvrnfhavundpw.supabase.co",
+    key: "sb_publishable_MvtkGRXrzMvvCzN2SFHq8A_2SnVwqN4"
   }
 };

@@ -226,6 +226,6 @@ body.locked #nav,body.locked #sf,body.locked #bell,body.locked #me,body.locked #
 .authbox h1{font-size:clamp(30px,5vw,40px);margin:0 0 6px}
 .authbox form{display:grid;gap:14px;margin:22px 0 18px}
 .authbox button.pri{width:100%;min-height:48px;font-size:16px}
-.authbox .err{margin:0}.authbox .err:empty,#delo:empty{display:none}
+.authbox .err{margin:0}.authbox .err:empty,#delo:empty,#pwo:empty{display:none}
 .authbox a{color:var(--gold)}
 #me.unsynced{box-shadow:0 0 0 2px #c0563f}

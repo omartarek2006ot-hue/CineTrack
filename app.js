@@ -25,8 +25,9 @@ const lname = c => { try { return LANG.of(c); } catch (e) { return c; } };
 /* ---------- state (browser) ---------- */
 const KEY = 'cinetrack.v2', OLDKEY = 'cinetrack.v1';
 const blank = () => ({v:2, watch:[], hist:[], rate:{}, fp:[], fg:[], conn:{}, seen:[], prof:{name:'', bio:'', fav:[]}, myrev:{}, meta:{}, pn:{}, cn:{}, set:{region: CFG.region, lang: CFG.language}});
-// With Firebase set in config.js, each person signs in and their data lives in their account.
-const FB = CFG.firebase?.apiKey && CFG.firebase?.projectId ? CFG.firebase : null, AUTHK = 'cinetrack.auth';
+// With Supabase set in config.js, each person signs in and their data lives in their account.
+const SB = CFG.supabase?.url && CFG.supabase?.key ? {url: CFG.supabase.url.replace(/\/+$/, ''), key: CFG.supabase.key} : null, AUTHK = 'cinetrack.auth';
+const FB = SB;
 let AUTH = null, LOCKED = !!FB;
 if (FB) try { AUTH = JSON.parse(localStorage.getItem(AUTHK) || 'null'); } catch (e) {}
 let S = blank();
@@ -38,41 +39,38 @@ const persist = () => { const k = localKey(); if (!k) return; try { localStorage
 const save = () => { if (LOCKED) return; S.upd = Date.now(); clearTimeout(saveT); saveT = setTimeout(() => { persist(); if (FB) queuePush(); }, 150); };
 addEventListener('pagehide', persist);
 
-/* ---------- accounts: Firebase Authentication and Cloud Firestore over REST ---------- */
-const gHost = (emu, h) => emu ? `${emu}/${h}` : `https://${h}`;
+/* ---------- accounts: Supabase Auth and a row-level-secured table, over REST ---------- */
 let pushT = 0, pushing = false, dirty = false, syncState = 'saved';
-async function fbAuth(path, body) {
-  let r; try { r = await fetch(`${gHost(FB.authEmulator, 'identitytoolkit.googleapis.com')}/v1/${path}?key=${encodeURIComponent(FB.apiKey)}`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}); } catch (e) { throw new Error('NETWORK'); }
+const sbHead = (tok, extra = {}) => ({apikey: SB.key, 'Content-Type': 'application/json', ...(tok ? {Authorization: 'Bearer ' + tok} : {}), ...extra});
+async function sbAuth(path, body, method = 'POST', tok = null) {
+  let r; try { r = await fetch(`${SB.url}/auth/v1/${path}`, {method, headers: sbHead(tok), body: body ? JSON.stringify(body) : undefined}); } catch (e) { throw new Error('NETWORK'); }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(String(j.error?.message || 'NETWORK').split(' ')[0]);
+  if (!r.ok) throw new Error(j.error_code || j.code || j.error || 'HTTP_' + r.status);
   return j;
 }
 function setAuth(j) {
-  AUTH = {uid: j.localId || j.user_id, email: j.email || AUTH?.email || '', idToken: j.idToken || j.id_token, refreshToken: j.refreshToken || j.refresh_token, exp: Date.now() + ((+(j.expiresIn || j.expires_in) || 3600) - 120) * 1000};
+  AUTH = {uid: j.user?.id || AUTH?.uid, email: j.user?.email || AUTH?.email || '', tok: j.access_token, refresh: j.refresh_token, exp: Date.now() + ((+j.expires_in || 3600) - 120) * 1000};
   localStorage.setItem(AUTHK, JSON.stringify(AUTH));
 }
-async function idToken() {
-  if (AUTH.exp > Date.now()) return AUTH.idToken;
-  let r; try { r = await fetch(`${gHost(FB.authEmulator, 'securetoken.googleapis.com')}/v1/token?key=${encodeURIComponent(FB.apiKey)}`, {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(AUTH.refreshToken)}); } catch (e) { throw new Error('NETWORK'); }
+async function token() {
+  if (AUTH.exp > Date.now()) return AUTH.tok;
+  let r; try { r = await fetch(`${SB.url}/auth/v1/token?grant_type=refresh_token`, {method: 'POST', headers: sbHead(), body: JSON.stringify({refresh_token: AUTH.refresh})}); } catch (e) { throw new Error('NETWORK'); }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) { if (r.status === 400 || r.status === 401) signOut('Your session ended. Please sign in again.', true); throw new Error('SESSION'); }
-  setAuth(j); return AUTH.idToken;
+  if (!r.ok) { if (r.status >= 400 && r.status < 500 && r.status !== 429) signOut('Your session ended. Please sign in again.', true); throw new Error('SESSION'); }
+  setAuth(j); return AUTH.tok;
 }
-const docName = () => `projects/${FB.projectId}/databases/(default)/documents/users/${AUTH.uid}`;
-const docURL = () => `${FB.firestoreEmulator || 'https://firestore.googleapis.com'}/v1/projects/${encodeURIComponent(FB.projectId)}/databases/(default)/documents/users/${AUTH.uid}`;
-async function fsFetch(url, opt = {}, again = true) {
-  let r; try { r = await fetch(url, {...opt, headers: {...(opt.headers || {}), Authorization: 'Bearer ' + await idToken()}}); } catch (e) { if (e.message === 'SESSION') throw e; throw new Error('NETWORK'); }
-  if (r.status === 401 && again) { AUTH.exp = 0; return fsFetch(url, opt, false); }
+async function db(path, opt = {}, again = true) {
+  let r; try { r = await fetch(`${SB.url}/rest/v1/${path}`, {...opt, headers: sbHead(await token(), opt.headers || {})}); } catch (e) { if (e.message === 'SESSION') throw e; throw new Error('NETWORK'); }
+  if (r.status === 401 && again) { AUTH.exp = 0; return db(path, opt, false); }
   return r;
 }
-let baseTime = null, conflicts = 0; // the cloud copy's version this device last saw; a save only succeeds on top of it
+let baseRev = null, conflicts = 0; // the cloud copy's version this device last saw; a save only succeeds on top of it
 async function cloudLoad() {
-  const r = await fsFetch(docURL());
-  if (r.status === 404) { baseTime = null; return null; }
+  const r = await db(`cinetrack_data?id=eq.${AUTH.uid}&select=data,rev`);
   if (!r.ok) throw new Error('LOAD_' + r.status);
-  const j = await r.json(); baseTime = j.updateTime || null;
-  const v = j.fields?.data?.stringValue;
-  return v ? JSON.parse(v) : null;
+  const row = (await r.json())[0];
+  baseRev = row ? row.rev : null;
+  return row ? row.data : null;
 }
 // combine this device's data with a newer copy saved elsewhere, keeping additions from both
 function mergeState(mine, theirs) {
@@ -98,24 +96,26 @@ async function cloudPush() {
   for (const k of Object.keys(S.meta)) if (!used.has(k)) delete S.meta[k];
   let failed = false;
   try {
-    const data = JSON.stringify(S);
-    if (data.length > 1e6) throw new Error('TOO_BIG');
-    const body = JSON.stringify({writes: [{update: {name: docName(), fields: {data: {stringValue: data}, upd: {integerValue: String(S.upd || Date.now())}}}, updateMask: {fieldPaths: ['data', 'upd']}, currentDocument: baseTime ? {updateTime: baseTime} : {exists: false}}]});
-    const r = await fsFetch(docURL().split('/documents/')[0] + '/documents:commit', {method: 'POST', headers: {'Content-Type': 'application/json'}, body});
-    if (r.status === 400 || r.status === 409 || r.status === 412) {
-      const e = await r.json().catch(() => ({}));
-      if (/FAILED_PRECONDITION|ALREADY_EXISTS|NOT_FOUND/.test(e.error?.status || '') || r.status !== 400) {
-        // another device saved first: merge both and save again
-        const c = await cloudLoad();
-        if (c) { S = mergeState(S, c); persist(); if (!LOCKED) { render(true); refreshNotes(); } }
-        if (++conflicts > 3) throw new Error('CONFLICT');
-        dirty = true; return;
-      }
-      throw new Error('SAVE_' + r.status);
+    const data = JSON.parse(JSON.stringify(S));
+    if (JSON.stringify(data).length > 1.8e6) throw new Error('TOO_BIG');
+    let r, ok;
+    if (baseRev === null) {
+      r = await db('cinetrack_data', {method: 'POST', headers: {Prefer: 'return=representation'}, body: JSON.stringify({id: AUTH.uid, data, rev: 1})});
+      ok = r.status === 201; if (ok) baseRev = 1;
+      else if (r.status !== 409) throw new Error('SAVE_' + r.status);
+    } else {
+      r = await db(`cinetrack_data?id=eq.${AUTH.uid}&rev=eq.${baseRev}`, {method: 'PATCH', headers: {Prefer: 'return=representation'}, body: JSON.stringify({data, rev: baseRev + 1, updated_at: new Date().toISOString()})});
+      if (!r.ok) throw new Error('SAVE_' + r.status);
+      ok = (await r.json()).length === 1; if (ok) baseRev++;
     }
-    if (!r.ok) throw new Error('SAVE_' + r.status);
-    baseTime = (await r.json().catch(() => ({}))).writeResults?.[0]?.updateTime || baseTime; conflicts = 0;
-    setSync('saved');
+    if (!ok) {
+      // another device saved first: merge both and save again
+      if (++conflicts > 3) throw new Error('CONFLICT');
+      const c = await cloudLoad();
+      if (c) { S = mergeState(S, c); persist(); if (!LOCKED) { render(true); refreshNotes(); } }
+      dirty = true; return;
+    }
+    conflicts = 0; setSync('saved');
   } catch (e) {
     failed = true; dirty = true; setSync('error');
     if (e.message === 'TOO_BIG') toast('Your account data is too large to save. Remove some history and try again.');
@@ -137,7 +137,7 @@ addEventListener('focus', cloudPull);
 setInterval(() => { if (!document.hidden) cloudPull(); }, 60000);
 addEventListener('beforeunload', e => { if (FB && (pushT || pushing || dirty) && AUTH && !LOCKED) { cloudPush(); e.preventDefault(); } });
 
-const AUTHMSG = {EMAIL_EXISTS: 'An account with this email already exists. Sign in instead.', INVALID_LOGIN_CREDENTIALS: 'That email and password do not match.', EMAIL_NOT_FOUND: 'That email and password do not match.', INVALID_PASSWORD: 'That email and password do not match.', USER_DISABLED: 'This account has been disabled.', WEAK_PASSWORD: 'Use a password of at least 6 characters.', INVALID_EMAIL: 'Enter a valid email address.', MISSING_PASSWORD: 'Enter your password.', TOO_MANY_ATTEMPTS_TRY_LATER: 'Too many attempts. Wait a few minutes and try again.', OPERATION_NOT_ALLOWED: 'Email sign-in is not switched on for this site yet (Firebase, Authentication, Sign-in method).', NETWORK: 'Could not reach the sign-in service. Check your connection.', CONFIGURATION_NOT_FOUND: 'Sign-in is not set up for this Firebase project yet (Authentication, Get started).'};
+const AUTHMSG = {user_already_exists: 'An account with this email already exists. Sign in instead.', email_exists: 'An account with this email already exists. Sign in instead.', invalid_credentials: 'That email and password do not match.', weak_password: 'Use a password of at least 6 characters.', email_address_invalid: 'Enter a valid email address.', validation_failed: 'Check the email and password and try again.', INVALID_EMAIL: 'Enter a valid email address.', MISSING_PASSWORD: 'Enter your password.', WEAK_PASSWORD: 'Use a password of at least 6 characters.', over_request_rate_limit: 'Too many attempts. Wait a few minutes and try again.', over_email_send_rate_limit: 'Too many emails were sent just now. Wait an hour and try again.', signup_disabled: 'New accounts are switched off for this site.', user_banned: 'This account has been disabled.', same_password: 'Choose a password different from your current one.', NETWORK: 'Could not reach the sign-in service. Check your connection.'};
 async function drawLogin(mode = 'in', msg = '') {
   LOCKED = true; document.body.classList.add('locked'); document.title = 'Sign in · CineTrack';
   const T = {in: ['Sign in', 'Your watchlist, history, ratings and stats are waiting in your account.', 'Sign in'], up: ['Create your account', 'Free. Your lists follow you to any browser or phone.', 'Create account'], reset: ['Reset your password', 'We will email you a link to choose a new password.', 'Send reset link']}[mode];
@@ -158,8 +158,10 @@ async function drawLogin(mode = 'in', msg = '') {
     if (mode !== 'reset' && pw.length < 6) { out.textContent = mode === 'up' ? AUTHMSG.WEAK_PASSWORD : AUTHMSG.MISSING_PASSWORD; return; }
     btn.disabled = true; out.textContent = '';
     try {
-      if (mode === 'reset') { try { await fbAuth('accounts:sendOobCode', {requestType: 'PASSWORD_RESET', email}); } catch (err) { if (err.message === 'NETWORK') throw err; } drawLogin('in'); toast('If that email has an account, a reset link is on its way.'); return; }
-      setAuth(await fbAuth(mode === 'up' ? 'accounts:signUp' : 'accounts:signInWithPassword', {email, password: pw, returnSecureToken: true}));
+      if (mode === 'reset') { try { await sbAuth('recover?redirect_to=' + encodeURIComponent(location.origin + location.pathname), {email}); } catch (err) { if (err.message === 'NETWORK' || /rate_limit/.test(err.message)) throw err; } drawLogin('in'); toast('If that email has an account, a reset link is on its way.'); return; }
+      const j = mode === 'up' ? await sbAuth('signup', {email, password: pw, data: {name: String(f.get('name') || '').trim()}}) : await sbAuth('token?grant_type=password', {email, password: pw});
+      if (!j.access_token) { drawLogin('in', 'Check your email to confirm your account, then sign in.'); return; }
+      setAuth(j);
       await startSession(mode === 'up' ? String(f.get('name') || '').trim() : null);
     } catch (err) { out.textContent = AUTHMSG[err.message] || 'Something went wrong (' + err.message + '). Try again.'; btn.disabled = false; }
   };
@@ -191,18 +193,17 @@ async function startSession(newName) {
 async function delAccount(pw) {
   const out = $('#delo');
   try {
-    setAuth(await fbAuth('accounts:signInWithPassword', {email: AUTH.email, password: pw, returnSecureToken: true}));
+    setAuth(await sbAuth('token?grant_type=password', {email: AUTH.email, password: pw}));
     clearTimeout(pushT); pushT = 0; dirty = false;
-    const r = await fsFetch(docURL(), {method: 'DELETE'}); if (!r.ok && r.status !== 404) throw new Error('DELETE_' + r.status);
-    await fbAuth('accounts:delete', {idToken: AUTH.idToken});
+    const r = await db('rpc/delete_my_account', {method: 'POST', body: '{}'}); if (!r.ok) throw new Error('DELETE_' + r.status);
     localStorage.removeItem(KEY + '.' + AUTH.uid); dlg.close(); await signOut('Your account and its data were deleted.', true);
   } catch (err) { if (out) out.textContent = AUTHMSG[err.message] || 'Could not delete the account (' + err.message + '). Try again.'; }
 }
 async function signOut(msg, expired) {
   if (!expired && (pushT || dirty || pushing)) { await cloudPush(); if (dirty) { toast('Your latest changes are not saved yet. Check your connection and try again.'); return; } }
   // a manual sign-out leaves nothing personal in this browser; an expired session keeps unsaved changes for the next sign-in
-  if (AUTH && !expired) localStorage.removeItem(KEY + '.' + AUTH.uid);
-  localStorage.removeItem(AUTHK); AUTH = null; S = blank(); baseTime = null; conflicts = 0; clearTimeout(pushT); pushT = 0; dirty = false;
+  if (AUTH && !expired) { localStorage.removeItem(KEY + '.' + AUTH.uid); fetch(`${SB.url}/auth/v1/logout`, {method: 'POST', headers: sbHead(AUTH.tok)}).catch(() => {}); }
+  localStorage.removeItem(AUTHK); AUTH = null; S = blank(); baseRev = null; conflicts = 0; clearTimeout(pushT); pushT = 0; dirty = false;
   $('#notes').hidden = true; NOTES = []; bell();
   history.replaceState(null, '', location.pathname + location.search);
   drawLogin('in', msg || '');
@@ -1096,7 +1097,7 @@ document.addEventListener('click', e => {
     case 'export': { const txt = JSON.stringify(S); navigator.clipboard?.writeText(txt).then(() => toast('Backup copied to your clipboard'), () => openDlg(`<h3 style="margin:0">Your backup</h3><textarea readonly>${esc(txt)}</textarea>${btns('Done')}`, () => {})); break; }
     case 'restore': openDlg(`<h3 style="margin:0">Restore a backup</h3><label>Paste the backup text<textarea id="rst"></textarea></label><p class="small muted" id="rsto" style="margin:0"></p>${btns('Restore')}`, () => { restore($('#rst').value); return false; }); break;
     case 'signout': signOut(); break;
-    case 'pwreset': fbAuth('accounts:sendOobCode', {requestType: 'PASSWORD_RESET', email: AUTH.email}).then(() => toast(`A link to choose a new password was sent to ${AUTH.email}`), err => toast(AUTHMSG[err.message] || 'Could not send the email. Try again.')); break;
+    case 'pwreset': openDlg(`<h3 style="margin:0">Change your password</h3><label>New password<input type="password" name="pw" minlength="6" autocomplete="new-password" required></label><p class="err small" id="pwo" style="margin:0"></p>${btns('Change password')}`, f => { const pw = String(f.get('pw') || ''); if (pw.length < 6) { $('#pwo').textContent = AUTHMSG.WEAK_PASSWORD; return false; } token().then(t => sbAuth('user', {password: pw}, 'PUT', t)).then(() => { dlg.close(); toast('Password changed'); }, err => { const o = $('#pwo'); if (o) o.textContent = AUTHMSG[err.message] || 'Could not change the password (' + err.message + ').'; }); return false; }); break;
     case 'delacct': openDlg(`<h3 style="margin:0">Delete your account?</h3><p style="margin:0">This permanently deletes your CineTrack account and everything in it: list, history, ratings, reviews and follows. Copy a backup first if you might want them later.</p><label>Your password<input type="password" name="pw" autocomplete="current-password" required></label><p class="err small" id="delo" style="margin:0"></p>${btns('Delete forever')}`, f => { delAccount(String(f.get('pw') || '')); return false; }); break;
     case 'reset': openDlg(`<h3 style="margin:0">Clear everything?</h3><p style="margin:0">This removes your list, history, ratings, reviews, follows and services${FB ? ' from your account' : ' from this browser'}.</p>${btns('Clear')}`, () => { const old = S; S = blank(); save(); render(true); bell(); toast('Library cleared', () => { S = old; save(); render(true); }); }); break;
   }
@@ -1153,7 +1154,19 @@ async function migrateV1(d, say) {
 (async () => {
   if (!CFG.tmdbToken) { $('#view').innerHTML = `<div class="page">${empty('CineTrack needs a TMDB API Read Access Token. Add it to config.js and reload.')}</div>`; return; }
   try { await loadGenres(); } catch (e) {}
-  if (!FB) boot(); else if (AUTH) startSession(null); else drawLogin();
+  if (!SB) { boot(); return; }
+  // coming back from a password-reset email: the link signs the person in
+  const hp = new URLSearchParams(location.hash.slice(1));
+  if (hp.get('access_token') || hp.get('error_description')) {
+    history.replaceState(null, '', location.pathname + location.search);
+    if (hp.get('error_description')) { drawLogin('in', 'That link has expired or was already used. Ask for a new one below.'); return; }
+    try {
+      const u = await sbAuth('user', null, 'GET', hp.get('access_token'));
+      setAuth({user: u, access_token: hp.get('access_token'), refresh_token: hp.get('refresh_token'), expires_in: hp.get('expires_in')});
+      if (hp.get('type') === 'recovery') setTimeout(() => $('[data-a=pwreset]') ? $('[data-a=pwreset]').click() : (location.hash = 'profile', setTimeout(() => $('[data-a=pwreset]')?.click(), 600)), 900);
+    } catch (e) { drawLogin('in', 'That link has expired or was already used. Ask for a new one below.'); return; }
+  }
+  if (AUTH) startSession(null); else drawLogin();
 })();
 // titles added from a backup or another device may arrive without saved details
 async function fillMeta() {
