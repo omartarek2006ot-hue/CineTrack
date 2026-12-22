@@ -25,13 +25,189 @@ const lname = c => { try { return LANG.of(c); } catch (e) { return c; } };
 /* ---------- state (browser) ---------- */
 const KEY = 'cinetrack.v2', OLDKEY = 'cinetrack.v1';
 const blank = () => ({v:2, watch:[], hist:[], rate:{}, fp:[], fg:[], conn:{}, seen:[], prof:{name:'', bio:'', fav:[]}, myrev:{}, meta:{}, pn:{}, cn:{}, set:{region: CFG.region, lang: CFG.language}});
+// With Firebase set in config.js, each person signs in and their data lives in their account.
+const FB = CFG.firebase?.apiKey && CFG.firebase?.projectId ? CFG.firebase : null, AUTHK = 'cinetrack.auth';
+let AUTH = null, LOCKED = !!FB;
+if (FB) try { AUTH = JSON.parse(localStorage.getItem(AUTHK) || 'null'); } catch (e) {}
 let S = blank();
-try { const raw = localStorage.getItem(KEY); if (raw) S = Object.assign(blank(), JSON.parse(raw)); else { const old = localStorage.getItem(OLDKEY); if (old) S = Object.assign(blank(), {legacy: JSON.parse(old)}); } } catch (e) {}
+if (!FB) try { const raw = localStorage.getItem(KEY); if (raw) S = Object.assign(blank(), JSON.parse(raw)); else { const old = localStorage.getItem(OLDKEY); if (old) S = Object.assign(blank(), {legacy: JSON.parse(old)}); } } catch (e) {}
 S.set = Object.assign({region: CFG.region, lang: CFG.language}, S.set);
 let saveT = 0;
-const persist = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { pruneCache(true); try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (_) { toast('Your browser storage is full; recent changes may not be kept.'); } } };
-const save = () => { clearTimeout(saveT); saveT = setTimeout(persist, 150); };
+const localKey = () => FB ? (AUTH && !LOCKED ? KEY + '.' + AUTH.uid : null) : KEY;
+const persist = () => { const k = localKey(); if (!k) return; try { localStorage.setItem(k, JSON.stringify(S)); } catch (e) { pruneCache(true); try { localStorage.setItem(k, JSON.stringify(S)); } catch (_) { if (!FB) toast('Your browser storage is full; recent changes may not be kept.'); } } };
+const save = () => { if (LOCKED) return; S.upd = Date.now(); clearTimeout(saveT); saveT = setTimeout(() => { persist(); if (FB) queuePush(); }, 150); };
 addEventListener('pagehide', persist);
+
+/* ---------- accounts: Firebase Authentication and Cloud Firestore over REST ---------- */
+const gHost = (emu, h) => emu ? `${emu}/${h}` : `https://${h}`;
+let pushT = 0, pushing = false, dirty = false, syncState = 'saved';
+async function fbAuth(path, body) {
+  let r; try { r = await fetch(`${gHost(FB.authEmulator, 'identitytoolkit.googleapis.com')}/v1/${path}?key=${encodeURIComponent(FB.apiKey)}`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}); } catch (e) { throw new Error('NETWORK'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(String(j.error?.message || 'NETWORK').split(' ')[0]);
+  return j;
+}
+function setAuth(j) {
+  AUTH = {uid: j.localId || j.user_id, email: j.email || AUTH?.email || '', idToken: j.idToken || j.id_token, refreshToken: j.refreshToken || j.refresh_token, exp: Date.now() + ((+(j.expiresIn || j.expires_in) || 3600) - 120) * 1000};
+  localStorage.setItem(AUTHK, JSON.stringify(AUTH));
+}
+async function idToken() {
+  if (AUTH.exp > Date.now()) return AUTH.idToken;
+  let r; try { r = await fetch(`${gHost(FB.authEmulator, 'securetoken.googleapis.com')}/v1/token?key=${encodeURIComponent(FB.apiKey)}`, {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(AUTH.refreshToken)}); } catch (e) { throw new Error('NETWORK'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { if (r.status === 400 || r.status === 401) signOut('Your session ended. Please sign in again.', true); throw new Error('SESSION'); }
+  setAuth(j); return AUTH.idToken;
+}
+const docName = () => `projects/${FB.projectId}/databases/(default)/documents/users/${AUTH.uid}`;
+const docURL = () => `${FB.firestoreEmulator || 'https://firestore.googleapis.com'}/v1/projects/${encodeURIComponent(FB.projectId)}/databases/(default)/documents/users/${AUTH.uid}`;
+async function fsFetch(url, opt = {}, again = true) {
+  let r; try { r = await fetch(url, {...opt, headers: {...(opt.headers || {}), Authorization: 'Bearer ' + await idToken()}}); } catch (e) { if (e.message === 'SESSION') throw e; throw new Error('NETWORK'); }
+  if (r.status === 401 && again) { AUTH.exp = 0; return fsFetch(url, opt, false); }
+  return r;
+}
+let baseTime = null, conflicts = 0; // the cloud copy's version this device last saw; a save only succeeds on top of it
+async function cloudLoad() {
+  const r = await fsFetch(docURL());
+  if (r.status === 404) { baseTime = null; return null; }
+  if (!r.ok) throw new Error('LOAD_' + r.status);
+  const j = await r.json(); baseTime = j.updateTime || null;
+  const v = j.fields?.data?.stringValue;
+  return v ? JSON.parse(v) : null;
+}
+// combine this device's data with a newer copy saved elsewhere, keeping additions from both
+function mergeState(mine, theirs) {
+  const m = Object.assign(blank(), theirs), uni = (a, b) => [...new Set([...(a || []), ...(b || [])])];
+  m.watch = uni(theirs.watch, mine.watch).filter(k => !(mine.hist || []).some(h => h.k === k) || (mine.watch || []).includes(k));
+  const seenAt = new Set((theirs.hist || []).map(h => h.at));
+  m.hist = [...(theirs.hist || []), ...(mine.hist || []).filter(h => !seenAt.has(h.at))];
+  for (const f of ['rate', 'myrev', 'conn', 'meta', 'pn', 'cn']) m[f] = Object.assign({}, theirs[f], mine[f]);
+  for (const f of ['fp', 'fg', 'seen']) m[f] = uni(theirs[f], mine[f]);
+  m.prof = mine.prof || theirs.prof; m.set = mine.set || theirs.set;
+  m.upd = Math.max(mine.upd || 0, theirs.upd || 0, Date.now());
+  return m;
+}
+function setSync(st) { syncState = st; const el = $('#syncst'); if (el) el.textContent = syncText(); $('#me')?.classList.toggle('unsynced', st === 'error'); }
+const syncText = () => ({saved: 'All changes are saved to your account.', saving: 'Saving to your account…', error: 'Not saved to your account yet. CineTrack will keep trying while this page is open.'})[syncState];
+function queuePush() { if (!AUTH || LOCKED) return; dirty = true; clearTimeout(pushT); pushT = setTimeout(cloudPush, 1200); }
+async function cloudPush() {
+  clearTimeout(pushT); pushT = 0;
+  if (!AUTH || LOCKED) return;
+  if (pushing) { dirty = true; return; }
+  pushing = true; dirty = false; setSync('saving');
+  const used = new Set([...S.hist.map(h => h.k), ...S.watch, ...Object.keys(S.rate), ...Object.keys(S.myrev)]);
+  for (const k of Object.keys(S.meta)) if (!used.has(k)) delete S.meta[k];
+  let failed = false;
+  try {
+    const data = JSON.stringify(S);
+    if (data.length > 1e6) throw new Error('TOO_BIG');
+    const body = JSON.stringify({writes: [{update: {name: docName(), fields: {data: {stringValue: data}, upd: {integerValue: String(S.upd || Date.now())}}}, updateMask: {fieldPaths: ['data', 'upd']}, currentDocument: baseTime ? {updateTime: baseTime} : {exists: false}}]});
+    const r = await fsFetch(docURL().split('/documents/')[0] + '/documents:commit', {method: 'POST', headers: {'Content-Type': 'application/json'}, body});
+    if (r.status === 400 || r.status === 409 || r.status === 412) {
+      const e = await r.json().catch(() => ({}));
+      if (/FAILED_PRECONDITION|ALREADY_EXISTS|NOT_FOUND/.test(e.error?.status || '') || r.status !== 400) {
+        // another device saved first: merge both and save again
+        const c = await cloudLoad();
+        if (c) { S = mergeState(S, c); persist(); if (!LOCKED) { render(true); refreshNotes(); } }
+        if (++conflicts > 3) throw new Error('CONFLICT');
+        dirty = true; return;
+      }
+      throw new Error('SAVE_' + r.status);
+    }
+    if (!r.ok) throw new Error('SAVE_' + r.status);
+    baseTime = (await r.json().catch(() => ({}))).writeResults?.[0]?.updateTime || baseTime; conflicts = 0;
+    setSync('saved');
+  } catch (e) {
+    failed = true; dirty = true; setSync('error');
+    if (e.message === 'TOO_BIG') toast('Your account data is too large to save. Remove some history and try again.');
+    else if (e.message !== 'SESSION') setTimeout(() => { if (dirty && !pushT) cloudPush(); }, 15000);
+  } finally { pushing = false; if (dirty && !failed) queuePush(); }
+}
+let pulledAt = 0;
+async function cloudPull() {
+  // pick up changes made on another device
+  if (!FB || !AUTH || LOCKED || pushT || pushing || dirty || Date.now() - pulledAt < 5000) return;
+  pulledAt = Date.now();
+  try { const c = await cloudLoad(); if (c && (c.upd || 0) > (S.upd || 0) && !pushT && !pushing && !dirty) { S = Object.assign(blank(), c); persist(); render(true); refreshNotes(); fillMeta(); } } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (!FB || !AUTH || LOCKED) return;
+  if (document.hidden) { persist(); if (pushT || dirty) cloudPush(); } else cloudPull();
+});
+addEventListener('focus', cloudPull);
+setInterval(() => { if (!document.hidden) cloudPull(); }, 60000);
+addEventListener('beforeunload', e => { if (FB && (pushT || pushing || dirty) && AUTH && !LOCKED) { cloudPush(); e.preventDefault(); } });
+
+const AUTHMSG = {EMAIL_EXISTS: 'An account with this email already exists. Sign in instead.', INVALID_LOGIN_CREDENTIALS: 'That email and password do not match.', EMAIL_NOT_FOUND: 'That email and password do not match.', INVALID_PASSWORD: 'That email and password do not match.', USER_DISABLED: 'This account has been disabled.', WEAK_PASSWORD: 'Use a password of at least 6 characters.', INVALID_EMAIL: 'Enter a valid email address.', MISSING_PASSWORD: 'Enter your password.', TOO_MANY_ATTEMPTS_TRY_LATER: 'Too many attempts. Wait a few minutes and try again.', OPERATION_NOT_ALLOWED: 'Email sign-in is not switched on for this site yet (Firebase, Authentication, Sign-in method).', NETWORK: 'Could not reach the sign-in service. Check your connection.', CONFIGURATION_NOT_FOUND: 'Sign-in is not set up for this Firebase project yet (Authentication, Get started).'};
+async function drawLogin(mode = 'in', msg = '') {
+  LOCKED = true; document.body.classList.add('locked'); document.title = 'Sign in · CineTrack';
+  const T = {in: ['Sign in', 'Your watchlist, history, ratings and stats are waiting in your account.', 'Sign in'], up: ['Create your account', 'Free. Your lists follow you to any browser or phone.', 'Create account'], reset: ['Reset your password', 'We will email you a link to choose a new password.', 'Send reset link']}[mode];
+  $('#view').innerHTML = `<div class="auth"><div class="authbg" id="authbg"></div><div class="authbox fade">
+    <h1>${T[0]}</h1><p class="muted">${T[1]}</p>
+    <form id="authf" novalidate>${mode === 'up' ? '<label>Name<input name="name" maxlength="60" autocomplete="name" placeholder="How you appear on reviews"></label>' : ''}
+      <label>Email<input name="email" type="email" autocomplete="email" required></label>
+      ${mode !== 'reset' ? `<label>Password<input name="pw" type="password" minlength="6" autocomplete="${mode === 'up' ? 'new-password' : 'current-password'}" required></label>` : ''}
+      <p class="err" id="autho" role="alert">${esc(msg)}</p>
+      <button class="pri" type="submit">${T[2]}</button></form>
+    <p class="small muted">${mode === 'in' ? 'New to CineTrack? <a href="#" data-auth="up">Create an account</a><br><a href="#" data-auth="reset">Forgot your password?</a>' : '<a href="#" data-auth="in">Back to sign in</a>'}</p></div></div>`;
+  $$('[data-auth]').forEach(a => a.onclick = e => { e.preventDefault(); drawLogin(a.dataset.auth); });
+  $('#authf input')?.focus();
+  $('#authf').onsubmit = async e => {
+    e.preventDefault();
+    const f = new FormData(e.target), email = String(f.get('email') || '').trim(), pw = String(f.get('pw') || ''), out = $('#autho'), btn = e.target.querySelector('button');
+    if (!/^\S+@\S+\.\S+$/.test(email)) { out.textContent = AUTHMSG.INVALID_EMAIL; return; }
+    if (mode !== 'reset' && pw.length < 6) { out.textContent = mode === 'up' ? AUTHMSG.WEAK_PASSWORD : AUTHMSG.MISSING_PASSWORD; return; }
+    btn.disabled = true; out.textContent = '';
+    try {
+      if (mode === 'reset') { try { await fbAuth('accounts:sendOobCode', {requestType: 'PASSWORD_RESET', email}); } catch (err) { if (err.message === 'NETWORK') throw err; } drawLogin('in'); toast('If that email has an account, a reset link is on its way.'); return; }
+      setAuth(await fbAuth(mode === 'up' ? 'accounts:signUp' : 'accounts:signInWithPassword', {email, password: pw, returnSecureToken: true}));
+      await startSession(mode === 'up' ? String(f.get('name') || '').trim() : null);
+    } catch (err) { out.textContent = AUTHMSG[err.message] || 'Something went wrong (' + err.message + '). Try again.'; btn.disabled = false; }
+  };
+  tm('/trending/movie/week', {}, 6 * H).then(j => { const r = (j.results || []).find(x => x.backdrop_path); const bg = $('#authbg'); if (r && bg) bg.style.backgroundImage = `url(${img(r.backdrop_path, 'w1280')})`; }).catch(() => {});
+}
+async function startSession(newName) {
+  $('#view').innerHTML = `<div class="page">${empty('Opening your account…')}</div>`;
+  const k = KEY + '.' + AUTH.uid;
+  let local = null; try { local = JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) {}
+  let cloud = null, reached = true;
+  try { cloud = await cloudLoad(); } catch (e) { if (e.message === 'SESSION') return; reached = false; }
+  if (!reached && !local) { $('#view').innerHTML = `<div class="page">${empty('Could not load your account. Check your connection and try again.', '<button class="pri" id="retry">Try again</button> <button id="so">Sign out</button>')}</div>`; $('#retry').onclick = () => startSession(newName); $('#so').onclick = () => signOut(); return; }
+  // changes this device made offline are merged into the account copy rather than replacing it
+  let s = cloud && local && (local.upd || 0) > (cloud.upd || 0) ? mergeState(local, cloud) : cloud || local, push = reached && s !== cloud;
+  if (!s) {
+    // a new account picks up a list kept in this browser before accounts existed
+    s = {};
+    if (newName !== null) { try { const anon = localStorage.getItem(KEY), old = localStorage.getItem(OLDKEY); if (anon) { s = JSON.parse(anon); localStorage.removeItem(KEY); toast('The list saved in this browser is now in your account'); } else if (old) s = {legacy: JSON.parse(old)}; } catch (e) {} }
+    push = true;
+  }
+  S = Object.assign(blank(), s);
+  S.set = Object.assign({region: CFG.region, lang: CFG.language}, S.set);
+  if (newName) S.prof.name = newName;
+  LOCKED = false; document.body.classList.remove('locked');
+  if (push) { S.upd = S.upd || Date.now(); persist(); cloudPush(); } else persist();
+  if (!reached) setSync('error');
+  boot();
+}
+async function delAccount(pw) {
+  const out = $('#delo');
+  try {
+    setAuth(await fbAuth('accounts:signInWithPassword', {email: AUTH.email, password: pw, returnSecureToken: true}));
+    clearTimeout(pushT); pushT = 0; dirty = false;
+    const r = await fsFetch(docURL(), {method: 'DELETE'}); if (!r.ok && r.status !== 404) throw new Error('DELETE_' + r.status);
+    await fbAuth('accounts:delete', {idToken: AUTH.idToken});
+    localStorage.removeItem(KEY + '.' + AUTH.uid); dlg.close(); await signOut('Your account and its data were deleted.', true);
+  } catch (err) { if (out) out.textContent = AUTHMSG[err.message] || 'Could not delete the account (' + err.message + '). Try again.'; }
+}
+async function signOut(msg, expired) {
+  if (!expired && (pushT || dirty || pushing)) { await cloudPush(); if (dirty) { toast('Your latest changes are not saved yet. Check your connection and try again.'); return; } }
+  // a manual sign-out leaves nothing personal in this browser; an expired session keeps unsaved changes for the next sign-in
+  if (AUTH && !expired) localStorage.removeItem(KEY + '.' + AUTH.uid);
+  localStorage.removeItem(AUTHK); AUTH = null; S = blank(); baseTime = null; conflicts = 0; clearTimeout(pushT); pushT = 0; dirty = false;
+  $('#notes').hidden = true; NOTES = []; bell();
+  history.replaceState(null, '', location.pathname + location.search);
+  drawLogin('in', msg || '');
+  if (!msg) toast('Signed out');
+}
 
 /* ---------- API with caching, de-duplication and a concurrency limit ---------- */
 const mem = new Map(), inflight = new Map(), CP = 'ct.c.';
@@ -791,7 +967,8 @@ V.profile = () => `<div class="page"><h1>${esc(S.prof.name || 'Your profile')}</
     <label>Your country, for releases and streaming<select id="preg">${COUNTRIES.filter(c => c[0].length === 2 && c[0] !== 'ar').map(([v, l]) => `<option value="${v}" ${S.set.region === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
     <label>Title language<select id="plang"><option value="en-US">English</option><option value="ar-EG" ${S.set.lang === 'ar-EG' ? 'selected' : ''}>العربية (Arabic, where available)</option><option value="fr-FR" ${S.set.lang === 'fr-FR' ? 'selected' : ''}>Français</option></select></label>
     <div class="row"><button class="pri" type="submit">Save</button></div></form>
-  <aside><div class="box" style="margin-bottom:20px"><h3>Your data</h3><p class="small muted">Your list, history, ratings and reviews are stored in this browser. Copy a backup to move them to another device, or restore one, including a backup from the earlier CineTrack.</p>
+  <aside>${FB && AUTH ? `<div class="box" style="margin-bottom:20px"><h3>Your account</h3><p style="margin:0 0 4px">${esc(AUTH.email)}</p><p class="small muted" id="syncst" style="margin:0 0 14px">${syncText()}</p>
+   <div class="row"><button data-a="signout">Sign out</button><button class="ghost" data-a="pwreset">Change password</button><button class="ghost" data-a="delacct">Delete account</button></div></div>` : ''}<div class="box" style="margin-bottom:20px"><h3>Your data</h3><p class="small muted">${FB ? 'Your list, history, ratings and reviews are saved to your account and follow you to any device where you sign in.' : 'Your list, history, ratings and reviews are stored in this browser.'} Copy a backup to move them to another device, or restore one, including a backup from the earlier CineTrack.</p>
    <div class="row"><button data-a="export">Copy backup</button><button data-a="restore">Restore backup</button><button class="ghost" data-a="reset">Clear everything</button></div></div>
    <div class="box"><h3>Cache</h3><p class="small muted">CineTrack keeps recent TMDB answers for a few hours so pages open instantly.</p><button class="ghost" data-a="clearcache">Clear cached data</button></div></aside></div></div>`;
 V.notfound = () => `<div class="page">${empty('That page does not exist.', '<a class="btn pri" href="#home">Go home</a>')}</div>`;
@@ -800,6 +977,7 @@ V.notfound = () => `<div class="page">${empty('That page does not exist.', '<a c
 let lastRoute = '';
 function route() { const h = location.hash.slice(1) || 'home'; const [a, ...rest] = h.split('/'); return [a, rest]; }
 function render(keep) {
+  if (LOCKED) { if (FB && !AUTH && !$('#authf')) drawLogin(); return; }
   const [r, args] = route();
   ROWS = {}; rowN = 0; FEED = null; clearInterval(heroT);
   const y = scrollY;
@@ -917,7 +1095,10 @@ document.addEventListener('click', e => {
     case 'clearcache': mem.clear(); pruneCache(true); toast('Cached data cleared'); break;
     case 'export': { const txt = JSON.stringify(S); navigator.clipboard?.writeText(txt).then(() => toast('Backup copied to your clipboard'), () => openDlg(`<h3 style="margin:0">Your backup</h3><textarea readonly>${esc(txt)}</textarea>${btns('Done')}`, () => {})); break; }
     case 'restore': openDlg(`<h3 style="margin:0">Restore a backup</h3><label>Paste the backup text<textarea id="rst"></textarea></label><p class="small muted" id="rsto" style="margin:0"></p>${btns('Restore')}`, () => { restore($('#rst').value); return false; }); break;
-    case 'reset': openDlg(`<h3 style="margin:0">Clear everything?</h3><p style="margin:0">This removes your list, history, ratings, reviews, follows and services from this browser.</p>${btns('Clear')}`, () => { const old = S; S = blank(); save(); render(true); bell(); toast('Library cleared', () => { S = old; save(); render(true); }); }); break;
+    case 'signout': signOut(); break;
+    case 'pwreset': fbAuth('accounts:sendOobCode', {requestType: 'PASSWORD_RESET', email: AUTH.email}).then(() => toast(`A link to choose a new password was sent to ${AUTH.email}`), err => toast(AUTHMSG[err.message] || 'Could not send the email. Try again.')); break;
+    case 'delacct': openDlg(`<h3 style="margin:0">Delete your account?</h3><p style="margin:0">This permanently deletes your CineTrack account and everything in it: list, history, ratings, reviews and follows. Copy a backup first if you might want them later.</p><label>Your password<input type="password" name="pw" autocomplete="current-password" required></label><p class="err small" id="delo" style="margin:0"></p>${btns('Delete forever')}`, f => { delAccount(String(f.get('pw') || '')); return false; }); break;
+    case 'reset': openDlg(`<h3 style="margin:0">Clear everything?</h3><p style="margin:0">This removes your list, history, ratings, reviews, follows and services${FB ? ' from your account' : ' from this browser'}.</p>${btns('Clear')}`, () => { const old = S; S = blank(); save(); render(true); bell(); toast('Library cleared', () => { S = old; save(); render(true); }); }); break;
   }
 });
 document.addEventListener('change', e => {
@@ -947,7 +1128,7 @@ async function restore(txt) {
   const old = S;
   if (d.v === 2) S = Object.assign(blank(), d);
   else { out.textContent = 'Converting your earlier CineTrack data…'; S = await migrateV1(d, m => { out.textContent = m; }); }
-  save(); dlg.close(); render(true); refreshNotes(); toast('Backup restored', () => { S = old; save(); render(true); });
+  save(); dlg.close(); render(true); refreshNotes(); fillMeta(); toast('Backup restored', () => { S = old; save(); render(true); });
 }
 async function migrateV1(d, say) {
   const L = Object.fromEntries((window.CATALOG || []).map(t => [t.id, t])), map = {};
@@ -972,11 +1153,22 @@ async function migrateV1(d, say) {
 (async () => {
   if (!CFG.tmdbToken) { $('#view').innerHTML = `<div class="page">${empty('CineTrack needs a TMDB API Read Access Token. Add it to config.js and reload.')}</div>`; return; }
   try { await loadGenres(); } catch (e) {}
+  if (!FB) boot(); else if (AUTH) startSession(null); else drawLogin();
+})();
+// titles added from a backup or another device may arrive without saved details
+async function fillMeta() {
+  const miss = [...new Set([...S.watch, ...S.hist.map(h => h.k), ...Object.keys(S.rate)])].filter(k => !S.meta[k]);
+  if (!miss.length) return;
+  await Promise.all(miss.map(k => ensureMeta(k).catch(() => {})));
+  const [r] = route(); if (['library', 'stats', 'home', 'releases', 'profile'].includes(r)) render(true);
+}
+async function boot() {
   if (S.legacy) { const lg = S.legacy; delete S.legacy; try { S = await migrateV1(lg); save(); } catch (e) {} }
   render();
   refreshNotes();
+  fillMeta();
   loadProviders().catch(() => {});
   // keep saved details fresh (release dates, next episodes) for titles on your list
   Object.entries(S.meta).filter(([, m]) => !m.full || m.d > TODAY || m.nx).slice(0, 12).forEach(([k]) => { const [mt, id] = k.split(':'); details(mt, id).then(d => { S.meta[k] = metaFrom(d, mt); save(); }).catch(() => {}); });
-})();
+}
 }

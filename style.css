@@ -217,3 +217,15 @@ footer{border-top:1px solid var(--line);background:#070708;margin-top:30px;paddi
 @keyframes fd{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 .err{padding:12px 16px;border:1px solid #6b2b2b;background:#2a1414;border-radius:10px;color:#f1c7c7}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+/* sign-in */
+body.locked #nav,body.locked #sf,body.locked #bell,body.locked #me,body.locked #notes{display:none!important}
+.auth{position:relative;min-height:100vh;display:grid;place-items:center;padding:110px var(--pad) 60px;overflow:hidden}
+.authbg{position:absolute;inset:0;background:center/cover no-repeat;opacity:.7;transform:scale(1.05);transition:opacity .8s}
+.authbg::after{content:"";position:absolute;inset:0;background:radial-gradient(ellipse at center,rgba(10,10,11,.35),var(--bg) 85%),linear-gradient(180deg,rgba(10,10,11,.45),rgba(10,10,11,.2) 50%,var(--bg))}
+.authbox{position:relative;width:min(420px,100%);background:rgba(20,20,22,.86);border:1px solid var(--line);border-radius:18px;padding:34px 30px;backdrop-filter:blur(14px);box-shadow:0 30px 80px rgba(0,0,0,.55)}
+.authbox h1{font-size:clamp(30px,5vw,40px);margin:0 0 6px}
+.authbox form{display:grid;gap:14px;margin:22px 0 18px}
+.authbox button.pri{width:100%;min-height:48px;font-size:16px}
+.authbox .err{margin:0}.authbox .err:empty,#delo:empty{display:none}
+.authbox a{color:var(--gold)}
+#me.unsynced{box-shadow:0 0 0 2px #c0563f}
